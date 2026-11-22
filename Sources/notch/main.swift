@@ -20,7 +20,7 @@ USAGE
   notch expand | collapse | search | settings
   notch page <number|home>        which page the expanded island shows
   notch preview <name>            charging, lowbattery, airpods, silent, unlocked, timerdone,
-                                  track, event, activity, welcome
+                                  track, event, activity, welcome, message
 
 EXAMPLES
   notch alert "Deployed" "v2.1" --icon checkmark.seal.fill --tint green

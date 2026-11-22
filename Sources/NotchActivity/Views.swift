@@ -50,6 +50,7 @@ struct IslandView: View {
             switch p {
             case .compact, .idle: model.expandNow()
             case .alert: model.actions?.dismissAlert()
+            case .message: model.actions?.openMessage()
             default: break
             }
         }
@@ -73,6 +74,11 @@ struct IslandView: View {
             if let alert = model.alert {
                 AlertContent(model: model, alert: alert)
                     .frame(width: g.notchWidth + 2 * model.alertEar, height: g.notchHeight)
+            }
+        case .message:
+            if let message = model.message {
+                MessageContent(model: model, banner: message)
+                    .frame(width: model.expandedWidth, height: g.notchHeight + model.messageHeight, alignment: .top)
             }
         case .expanded:
             ExpandedContent(model: model)
@@ -115,7 +121,8 @@ struct HeroLayer: View {
                     .onTapGesture { model.music.openSourceApp() }
                     .help(track.isDemo ? "" : "Open \(track.appName)")
 
-                Waveform(playing: track.isPlaying, colors: track.colors)
+                // Dictation silences other audio while the player still reports playing.
+                Waveform(playing: track.isPlaying && !model.dictation.active, colors: track.colors)
                     .frame(width: Waveform.width, height: Waveform.height)
                     .scaleEffect(wave.visible ? wave.size : 0.4)
                     .opacity(wave.visible ? 1 : 0)
@@ -314,6 +321,109 @@ struct AlertContent: View {
 }
 
 // MARK: - Expanded
+
+/// A new text message, dropped down from the notch like an iPhone notification. Resting the
+/// pointer on it reveals the whole message (when Settings allows); clicking opens the chat.
+struct MessageContent: View {
+    let model: IslandModel
+    let banner: MessageBanner
+
+    var body: some View {
+        let g = model.geometry
+        let revealed = model.messageRevealed
+        let lines = model.messageLineLimit(banner)
+        VStack(spacing: 0) {
+            Ears(notch: g.notchWidth, ear: model.expandedEar, height: g.notchHeight,
+                 leadingAlignment: .leading, trailingAlignment: .trailing, inset: 18) {
+                HStack(spacing: 5) {
+                    Image(nsImage: MessageIcons.app).resizable().frame(width: 14, height: 14)
+                    Text("Messages").earTitle()
+                }
+            } trailing: {
+                Text(banner.count > 1 ? "\(banner.count) new" : "now").earTitle()
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                MessageAvatar(banner: banner, revealed: revealed)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(revealed ? banner.realSender : banner.sender)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        if let group = banner.group, revealed || !banner.showsAppIcon {
+                            Text(group.isEmpty ? "Group" : group)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white.opacity(0.45))
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(height: 18)
+                    if lines > 0, let line = model.messageLine(banner) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            if banner.isSummary || banner.summarizing, !revealed {
+                                Image(systemName: MessageIcons.summarySymbol)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .symbolEffect(.pulse, isActive: banner.summarizing)
+                            }
+                            Text(line)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white.opacity(banner.summarizing && !revealed ? 0.45 : 0.82))
+                                .lineLimit(lines)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .contentTransition(.opacity)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Island.pagePadding)
+            .padding(.top, 10)
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .help("Open in Messages")
+    }
+}
+
+struct MessageAvatar: View {
+    let banner: MessageBanner
+    let revealed: Bool
+
+    var body: some View {
+        let appIcon = banner.showsAppIcon && !revealed
+        ZStack {
+            if appIcon {
+                Image(nsImage: MessageIcons.app).resizable()
+            } else if let photo = banner.photo {
+                Image(nsImage: photo).resizable().scaledToFill().clipShape(Circle())
+            } else {
+                Circle()
+                    .fill(LinearGradient(colors: [Color(white: 0.64), Color(white: 0.44)],
+                                         startPoint: .top, endPoint: .bottom))
+                if let initials = banner.initials, !initials.isEmpty {
+                    Text(initials.uppercased())
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                } else {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+            }
+        }
+        .frame(width: 40, height: 40)
+        .overlay(alignment: .bottomTrailing) {
+            if !appIcon {
+                // The Messages badge on the face, like an iPhone notification.
+                Image(nsImage: MessageIcons.app).resizable()
+                    .frame(width: 17, height: 17)
+                    .offset(x: 4, y: 4)
+            }
+        }
+    }
+}
 
 struct ExpandedContent: View {
     let model: IslandModel

@@ -13,7 +13,9 @@ import SwiftUI
 //   notchactivity://expand   collapse   search   settings
 //   notchactivity://page?index=2             (which page the expanded island shows; "home" = last)
 //   notchactivity://preview?name=charging    (samples: charging, lowbattery, airpods, silent,
-//                                             unlocked, timerdone, track, event, activity, welcome)
+//                                             unlocked, timerdone, track, event, activity, welcome,
+//                                             message; for message, detail=full|summary|beginning|
+//                                             sender|minimal and reveal=1 are optional)
 //
 // `progress` is 0...1 (or "40%"), or "indeterminate" for a spinner. `tint` is a color name
 // or #RRGGBB. `icon` is an SF Symbol name. `url` (http/https) adds an Open button.
@@ -71,6 +73,8 @@ extension NotchController {
             let name = (q["name"] ?? "").lowercased()
             if name == "welcome" {
                 showWelcome()
+            } else if name == "message" {
+                previewMessage(detail: q["detail"].flatMap(MessageDetail.init(rawValue:)), reveal: q["reveal"] == "1")
             } else if let index = Self.previewNames.firstIndex(of: name) {
                 runPreview(index)
             }

@@ -11,6 +11,7 @@ enum Presentation: Equatable {
     case hidden     // no notched display, the user hid it, or something is full screen
     case idle       // nothing live: the island is just the notch
     case compact    // primary activity in the ears beside the notch
+    case message    // a new text message, dropped down below the notch
     case alert      // transient event (charging, AirPods, a new track...)
     case expanded   // hover / pinned: full card for the current page
     case search     // Spotlight-style search field
@@ -76,6 +77,7 @@ struct HeroSlot: Equatable {
     func finishWelcome()
     func endCustomActivity(_ id: String)
     func open(_ url: URL)
+    func openMessage()
 }
 
 @MainActor @Observable
@@ -92,6 +94,8 @@ final class IslandModel {
     let calendar = CalendarMonitor()
     let power = PowerMonitor()
     let audio = AudioMonitor()
+    let dictation = DictationMonitor()
+    let messages = MessageMonitor()
     let search = SearchModel()
 
     var customs: [CustomActivity] = []
@@ -105,6 +109,9 @@ final class IslandModel {
     var dropHighlighted = false
     var welcoming = false
     var alert: IslandAlert?
+    var message: MessageBanner?
+    /// Previews only: show the message as if the pointer rested on it.
+    var revealMessage = false
     var pageIndex = 0
     var now = Date()
 
@@ -114,10 +121,15 @@ final class IslandModel {
 
     func custom(_ id: String) -> CustomActivity? { customs.first { $0.id == id } }
 
+    /// Whether the track holds a place in the resting island. Paused music lets go after a
+    /// moment, so the notch goes back to empty; it stays reachable on hover (see `pages`).
+    /// Set by the controller, which animates the change.
+    var musicResting = false
+
     /// Live activities, primary first.
     var activities: [Page] {
         var live: [Page] = []
-        if music.track != nil { live.append(.music) }
+        if music.track != nil, musicResting { live.append(.music) }
         if timer.isActive { live.append(.timer) }
         if calendar.upcoming != nil { live.append(.calendar) }
         live += customs.map { .custom($0.id) }
@@ -127,7 +139,11 @@ final class IslandModel {
             return ra != rb ? ra < rb : a.offset < b.offset
         }.map(\.element)
     }
-    var pages: [Page] { activities + [.home] }
+    /// What the expanded island can show: live activities, then paused music (so it can be
+    /// resumed from the card), then Home.
+    var pages: [Page] {
+        activities + (music.track != nil && !musicResting ? [.music] : []) + [.home]
+    }
     var currentPage: Page {
         let p = pages
         return p[min(max(pageIndex, 0), p.count - 1)]
@@ -145,6 +161,7 @@ final class IslandModel {
         if dropTargeting { return .drop }
         if searching { return .search }
         if welcoming { return .welcome }
+        if message != nil { return .message }
         if alert != nil { return .alert }
         if hovering || pinned { return .expanded }
         return primary == nil ? .idle : .compact
@@ -186,6 +203,7 @@ final class IslandModel {
         case .hidden, .idle: return CGSize(width: n, height: h)
         case .compact: return CGSize(width: n + 2 * compactEar, height: h)
         case .alert: return CGSize(width: n + 2 * alertEar, height: h)
+        case .message: return CGSize(width: expandedWidth, height: h + messageHeight)
         case .expanded: return CGSize(width: expandedWidth, height: h + pageHeight(currentPage))
         case .search: return CGSize(width: expandedWidth, height: h + search.contentHeight)
         case .drop: return CGSize(width: expandedWidth, height: h + 100)
@@ -196,13 +214,14 @@ final class IslandModel {
     var bottomRadius: CGFloat {
         switch presentation {
         case .expanded, .search, .drop, .welcome: 32
+        case .message: 28
         case .alert: 16
         default: 12
         }
     }
 
     var isLarge: Bool {
-        [.expanded, .search, .drop, .welcome].contains(presentation)
+        [.expanded, .search, .drop, .welcome, .message].contains(presentation)
     }
 
     var showsBubble: Bool { presentation == .compact && secondary != nil }
@@ -228,6 +247,46 @@ final class IslandModel {
                          n + 2 * (Island.compactTextEar + 3 * Island.shoulder + h))
         return CGSize(width: widest + 2 * Island.shoulder + 2 * Island.shadowPad,
                       height: h + Island.maxContentHeight + Island.shadowPad)
+    }
+
+    // MARK: Messages
+
+    /// Resting the pointer on a message shows all of it, when Settings allows that.
+    var messageRevealed: Bool {
+        message != nil && (revealMessage || (hovering && settings[.messageReveal]))
+    }
+
+    /// The line under the sender's name right now.
+    func messageLine(_ b: MessageBanner) -> String? {
+        if messageRevealed { return b.full }
+        return b.summarizing ? "Summarizing…" : b.preview
+    }
+
+    /// Lines the message text gets, measured with the font the view uses at the island's width:
+    /// two at rest (four for "Full message"), up to eight when revealed.
+    func messageLineLimit(_ b: MessageBanner) -> Int {
+        guard let line = messageLine(b), !line.isEmpty else { return 0 }
+        let font = NSFont.systemFont(ofSize: 13)
+        let icon: CGFloat = (b.isSummary || b.summarizing) && !messageRevealed ? 18 : 0
+        let width = expandedWidth - 2 * Island.pagePadding - 40 - 12 - icon
+        let measured = (line as NSString).boundingRect(
+            with: NSSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height
+        let lines = max(1, Int((measured / Self.messageLineHeight - 0.1).rounded(.up)))
+        let cap = messageRevealed ? 8 : (b.detail == .full ? 4 : 2)
+        return min(cap, lines)
+    }
+
+    static let messageLineHeight: CGFloat = {
+        let font = NSFont.systemFont(ofSize: 13)
+        return ceil(font.ascender - font.descender + font.leading)
+    }()
+
+    /// Height below the notch band: padding, the name row, then the text lines.
+    var messageHeight: CGFloat {
+        guard let b = message else { return 66 }
+        let lines = CGFloat(messageLineLimit(b))
+        return max(66, 10 + 18 + (lines > 0 ? 3 + lines * Self.messageLineHeight : 0) + 15)
     }
 
     // MARK: Hero elements

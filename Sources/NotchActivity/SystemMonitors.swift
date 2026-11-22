@@ -213,3 +213,124 @@ final class ScreenLockMonitor {
         }
     }
 }
+
+// MARK: - Dictation
+
+/// Notices macOS dictation, which silences other audio without the player pausing: Music keeps
+/// reporting "playing" the whole time, so without this the waveform keeps moving.
+///
+/// Nothing tells other apps that dictation is on, and the microphone doesn't show as in use.
+/// What can be seen is the speech service (`com.apple.CoreSpeech`) playing its start and stop
+/// chimes, about 2.5 s each. Recorded 2026-11-21 over four sessions: a start chime, the dictation,
+/// a stop chime; switching it on and straight off again merges both chimes into one ~4 s sound.
+/// So the first chime starts a session, the next one ends it, a long chime does both, and a
+/// session never lasts more than a minute without a chime, so a missed one can't stick.
+@MainActor @Observable
+final class DictationMonitor {
+    private(set) var active = false
+
+    /// The speech service's audio clients. CoreAudio announces clients coming and going, but
+    /// not their sound starting or stopping (checked 2026-11-21: no per-client notification
+    /// fires), so the chimes are polled four times a second. That's one or two property reads.
+    @ObservationIgnored private var speechClients: [AudioObjectID] = []
+    @ObservationIgnored private var listListener: AudioObjectPropertyListenerBlock?
+    @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var chiming = false
+    @ObservationIgnored private var chimeStarted: Date?
+    @ObservationIgnored private var sessionChime: Date?
+    @ObservationIgnored private var timeout: DispatchWorkItem?
+
+    nonisolated static let speechService = "com.apple.CoreSpeech"
+    static let longestSession: TimeInterval = 60
+    /// Longer than one chime: a start and a stop chime played back to back.
+    static let mergedChime: TimeInterval = 3.2
+
+    func start() {
+        var addr = Self.address(kAudioHardwarePropertyProcessObjectList)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.rescan() }
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main, block) == noErr {
+            listListener = block
+        }
+        rescan()
+        chiming = speechClients.contains(where: Self.isPlayingSound)   // a chime already under way doesn't count
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.soundChanged() }
+        }
+        t.tolerance = 0.05
+        RunLoop.main.add(t, forMode: .common)
+        pollTimer = t
+    }
+
+    private func rescan() {
+        speechClients = Self.processObjects().filter { Self.bundleID(of: $0) == Self.speechService }
+    }
+
+    private func soundChanged() {
+        guard !speechClients.isEmpty || chiming else { return }
+        let playing = speechClients.contains(where: Self.isPlayingSound)
+        guard playing != chiming else { return }
+        chiming = playing
+        let now = Date()
+        if playing {
+            if active { end() } else { begin(now) }
+            chimeStarted = now
+        } else if active, let started = chimeStarted, started == sessionChime,
+                  now.timeIntervalSince(started) > Self.mergedChime {
+            end()
+        }
+    }
+
+    private func begin(_ now: Date) {
+        islandLog.notice("Dictation started (speech chime)")
+        active = true
+        sessionChime = now
+        timeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.end() } }
+        timeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.longestSession, execute: work)
+    }
+
+    private func end() {
+        if active { islandLog.notice("Dictation ended") }
+        active = false
+        sessionChime = nil
+        timeout?.cancel()
+        timeout = nil
+    }
+
+    // MARK: CoreAudio reads
+
+    nonisolated private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    nonisolated private static func processObjects() -> [AudioObjectID] {
+        var addr = address(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids
+    }
+
+    nonisolated private static func bundleID(of id: AudioObjectID) -> String? {
+        var addr = address(kAudioProcessPropertyBundleID)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        return withUnsafeMutablePointer(to: &value) { ptr -> String? in
+            guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, ptr) == noErr, let v = ptr.pointee else { return nil }
+            return v.takeRetainedValue() as String
+        }
+    }
+
+    nonisolated private static func isPlayingSound(_ id: AudioObjectID) -> Bool {
+        var addr = address(kAudioProcessPropertyIsRunningOutput)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr && value != 0
+    }
+}

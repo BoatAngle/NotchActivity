@@ -65,6 +65,9 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
     private var exitWork: DispatchWorkItem?
     private var alertQueue: [IslandAlert] = []
     private var alertWork: DispatchWorkItem?
+    /// Messages waiting for the one on screen to finish (see Messages.swift).
+    var messageQueue: [IncomingMessage] = []
+    var messageWork: DispatchWorkItem?
     private var lastDragChangeCount = NSPasteboard(name: .drag).changeCount
     private var scrollAccumulator: CGFloat = 0
     private var scrollLocked = false
@@ -74,6 +77,11 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
     private var obscurer = Obscurer.none
     private var presentationObserver: NSKeyValueObservation?
     private var coverCheckCountdown = 0
+    /// When the current track was first seen paused (see `updateMusicResting`).
+    private var musicPausedAt: Date?
+    /// How long paused music keeps its place, so a quick pause or the gap between songs
+    /// doesn't make the island bounce.
+    private static let pausedGrace: TimeInterval = 2.5
     private var spaceCheckPhase = false
 
     /// Why the island is currently out of the way (see FullScreen.swift).
@@ -120,9 +128,12 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
         model.audio.onDeviceChange = { [weak self] device in self?.outputChanged(device) }
         model.audio.onMuteChange = { [weak self] muted in self?.muteChanged(muted) }
         model.audio.start()
+        model.dictation.start()
         lockMonitor.onUnlock = { [weak self] in self?.unlocked() }
         lockMonitor.start()
         if settings[.calendar] { model.calendar.setEnabled(true, prompt: false) }
+        model.messages.onMessage = { [weak self] message in self?.messageArrived(message) }
+        if settings[.messages] { model.messages.setEnabled(true) }
 
         addTimer(every: 0.5) { [weak self] in self?.clockTick() }
         addTimer(every: 0.1) { [weak self] in self?.pointerTick() }
@@ -187,6 +198,8 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
             }
         case .hideInFullScreen:
             updateObscured()
+        case .messages:
+            model.messages.setEnabled(model.settings[.messages])
         default:
             break
         }
@@ -239,6 +252,8 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
             // Nothing queued should pop out when the island comes back.
             alertQueue.removeAll()
             dismissAlert()
+            messageQueue.removeAll()
+            dismissMessage()
             enterWork?.cancel(); enterWork = nil
             model.hovering = false
             if model.searching { endSearch() }
@@ -296,11 +311,34 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
     }
 
     private func pointerTick() {
+        updateMusicResting()
         updateHover()
         detectFileDrag()
         // Every 0.2s: has the notched display gone into (or out of) a full-screen Space?
         spaceCheckPhase.toggle()
         if spaceCheckPhase { updateObscured(checkWindows: false) }
+    }
+
+    // MARK: Paused music
+
+    /// Paused music leaves the resting island after a short grace, unless Settings keeps it.
+    /// Never while the island is open: the card shouldn't jump while someone is using it.
+    private func updateMusicResting() {
+        var resting = false
+        if let track = model.music.track {
+            if track.isPlaying {
+                musicPausedAt = nil
+                resting = true
+            } else {
+                let since = musicPausedAt ?? Date()
+                musicPausedAt = since
+                resting = model.settings[.keepPausedMusic] || Date().timeIntervalSince(since) < Self.pausedGrace
+            }
+        } else {
+            musicPausedAt = nil
+        }
+        guard resting != model.musicResting, model.presentation != .expanded else { return }
+        withAnimation(resting ? Island.pop : Island.settle) { model.musicResting = resting }
     }
 
     // MARK: Hover
@@ -342,6 +380,8 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
         withAnimation(value ? Island.morph : Island.settle) {
             model.hovering = value
             if !value, !model.pinned { model.pageIndex = 0 }
+            // Closing with paused music goes straight back to the notch, not via the compact view.
+            if !value { updateMusicResting() }
         }
         if value { haptic() }
     }
@@ -363,7 +403,7 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
         if e.phase == .ended || e.phase == .cancelled { scrollAccumulator = 0; scrollLocked = false }
     }
 
-    private func haptic() {
+    func haptic() {
         guard model.settings[.haptics] else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
@@ -508,7 +548,9 @@ final class NotchController: NSObject, NSApplicationDelegate, NSMenuDelegate, Is
     func openSettings(activate: Bool) {
         withAnimation(Island.settle) { model.hovering = false }
         if settingsWindow == nil {
-            let view = SettingsView(model: model) { [weak self] in self?.showWelcome() }
+            let view = SettingsView(model: model,
+                                    showWelcome: { [weak self] in self?.showWelcome() },
+                                    previewMessage: { [weak self] in self?.previewMessage() })
             let window = NSWindow(contentViewController: NSHostingController(rootView: view))
             window.title = "NotchActivity Settings"
             window.styleMask = [.titled, .closable]

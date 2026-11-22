@@ -86,6 +86,13 @@ final class MusicController {
     @ObservationIgnored private lazy var artwork = ArtworkResolver(bridge: bridge)
     /// The artwork lookup the island is waiting on; older results are ignored.
     @ObservationIgnored private var artworkKey = ""
+    /// The last track seen playing, held while another app's paused item briefly takes its place.
+    @ObservationIgnored private var anchor: RawTrack?
+    /// When the system first reported nothing playing, so a momentary gap doesn't clear the island.
+    @ObservationIgnored private var missingSince: Date?
+    /// Title and artist of the last song announced with a track preview.
+    @ObservationIgnored private var announced: String?
+    @ObservationIgnored private var holding = false
     @ObservationIgnored private var tickTimer: Timer?
     @ObservationIgnored private var lastRaw: RawTrack?
     @ObservationIgnored private var pausedSince: Date?
@@ -125,6 +132,9 @@ final class MusicController {
         UserDefaults.standard.set(s.rawValue, forKey: "musicSource")
         lastRaw = nil
         pausedSince = nil
+        anchor = nil
+        missingSince = nil
+        announced = nil
         hasLoadedOnce = false
         if s == .automatic, backend == .system { system.start() } else { system.stop() }
         if s == .automatic { setTrack(nil) }
@@ -143,13 +153,44 @@ final class MusicController {
         }
     }
 
-    private func apply(_ raw: RawTrack?) {
+    private func apply(_ incoming: RawTrack?) {
         guard setting == .automatic else { return }
-        guard let raw, !raw.title.isEmpty else {
-            pausedSince = nil
-            setTrack(nil)
+        let now = Date()
+        var current = incoming.flatMap { $0.title.isEmpty ? nil : $0 }
+
+        // macOS sometimes hands the Now Playing slot back and forth between the app that's
+        // playing and another app's paused item: recorded 2026-11-21, Music and a Safari web app
+        // with a stopped video swapped seven times in half a minute. A playing track wins over
+        // another app's paused one (or over nothing) for as long as it can still be playing.
+        if let held = anchor {
+            if let c = current, c.bundleID == held.bundleID || c.isPlaying {
+                anchor = nil                 // its own app spoke up, or something else really started
+            } else if Self.canStillBePlaying(held, at: now) {
+                if !holding {
+                    holding = true
+                    nowPlayingLog.notice("Holding \(held.bundleID, privacy: .public) as playing; macOS reports \(current?.bundleID ?? "nothing", privacy: .public) \(current == nil ? "" : "paused", privacy: .public)")
+                }
+                current = held
+            } else {
+                anchor = nil
+            }
+        }
+        if let c = current, c.isPlaying { anchor = c }
+        if holding, current?.bundleID != anchor?.bundleID || incoming?.bundleID == anchor?.bundleID {
+            holding = false
+            nowPlayingLog.notice("Stopped holding; showing \(current?.bundleID ?? "nothing", privacy: .public)")
+        }
+
+        guard let raw = current else {
+            // Don't clear the island on a momentary gap; wait to see that nothing is playing.
+            if missingSince == nil { missingSince = now }
+            if let since = missingSince, now.timeIntervalSince(since) >= 3 {
+                pausedSince = nil
+                setTrack(nil)
+            }
             return
         }
+        missingSince = nil
         if raw.isPlaying { pausedSince = nil } else if pausedSince == nil { pausedSince = Date() }
         if let limit = pausedTimeout(), let since = pausedSince, Date().timeIntervalSince(since) > limit {
             setTrack(nil)
@@ -159,13 +200,13 @@ final class MusicController {
         let id = raw.id, key = raw.artworkKey
         let cached = artwork.cached(key)
         // While a better cover loads for the same track, keep showing the one it has.
-        let current = track?.id == id ? track : nil
+        let shown = track?.id == id ? track : nil
         setTrack(TrackInfo(id: id, title: raw.title, artist: raw.artist, album: raw.album,
                            duration: max(0, raw.duration), position: raw.position, sampledAt: raw.sampledAt,
                            isPlaying: raw.isPlaying, rate: raw.rate,
                            appBundleID: raw.bundleID, appName: raw.appName,
-                           artwork: cached?.image ?? current?.artwork,
-                           colors: cached?.colors ?? current?.colors ?? AppIcons.colors(for: raw.bundleID)))
+                           artwork: cached?.image ?? shown?.artwork,
+                           colors: cached?.colors ?? shown?.colors ?? AppIcons.colors(for: raw.bundleID)))
         artworkKey = key
         artwork.resolve(raw, allowOnline: allowOnlineArtwork()) { [weak self] image, colors in
             guard let self, self.artworkKey == key, self.track?.id == id else { return }
@@ -174,11 +215,29 @@ final class MusicController {
         }
     }
 
+    /// Whether a track last seen playing could still be: its app is running, and the song
+    /// hasn't had time to end (or, with no known length, it was seen in the last 10 minutes).
+    private static func canStillBePlaying(_ t: RawTrack, at now: Date) -> Bool {
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: t.bundleID).isEmpty else { return false }
+        let elapsed = now.timeIntervalSince(t.sampledAt) * max(t.rate, 0.1)
+        return t.duration > 1 ? t.position + elapsed < t.duration + 2 : elapsed < 600
+    }
+
     private func setTrack(_ new: TrackInfo?) {
         let old = track
         if new != old { track = new }
-        if let new, new.id != old?.id, new.isPlaying, hasLoadedOnce { onTrackChange?(new) }
-        if new != nil { hasLoadedOnce = true }
+        if let new {
+            // Announce each song once, however many times macOS re-reports it.
+            let song = "\(new.title.lowercased())|\(new.artist.lowercased())"
+            if !hasLoadedOnce {
+                announced = song             // whatever was already playing at launch isn't news
+            } else if new.isPlaying, song != announced {
+                announced = song
+                nowPlayingLog.notice("Track preview: a different song from \(new.appBundleID ?? "demo", privacy: .public)")
+                onTrackChange?(new)
+            }
+            hasLoadedOnce = true
+        }
     }
 
     // MARK: Controls
@@ -241,8 +300,25 @@ final class MusicController {
 
     private func perform(_ command: MediaRemote.Command, script: String, for t: TrackInfo) {
         switch backend {
-        case .system: MediaRemote.send(command)
-        case .scripts: runScript(script, for: t)
+        case .system:
+            // A system command goes to whatever macOS currently calls Now Playing. If the island
+            // is holding on to a track from another app (see `anchor`), tell that app directly when
+            // it can be scripted without a prompt, so "pause" can't start the other app instead.
+            guard let id = t.appBundleID, let reported = lastRaw?.bundleID, reported != id,
+                  ScriptBridge.players.contains(id) else {
+                MediaRemote.send(command)
+                return
+            }
+            let bridge = self.bridge
+            bridge.queue.async {
+                if bridge.automationPermitted(id) {
+                    _ = bridge.run("tell application id \"\(id)\"\n\(script)\nend tell")
+                } else {
+                    DispatchQueue.main.async { MediaRemote.send(command) }
+                }
+            }
+        case .scripts:
+            runScript(script, for: t)
         }
     }
 

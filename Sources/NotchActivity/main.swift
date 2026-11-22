@@ -14,6 +14,7 @@ import AppKit
 //   SystemMonitors.swift   charging / low battery, output device, mute, screen unlock
 //   FullScreen.swift       detects full-screen apps on the notched display
 //   CalendarMonitor.swift  next calendar event as a live activity
+//   Messages.swift         new texts from the Messages database, Contacts, summaries
 //   ExternalAPI.swift      notchactivity:// URL scheme (used by the `notch` CLI and Shortcuts)
 //   Search.swift           app search + calculator
 //   Views.swift            SwiftUI for every presentation

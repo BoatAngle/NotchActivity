@@ -47,5 +47,7 @@
 	<string>NotchActivity shows your next event in the notch shortly before it starts.</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>NotchActivity shows your next event in the notch shortly before it starts.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>NotchActivity shows the name and photo of the person who sent you a message.</string>
 </dict>
 </plist>
