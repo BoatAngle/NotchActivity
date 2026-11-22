@@ -10,7 +10,7 @@ The notch turns into a black island that shows what's happening: the song that's
 
 | | |
 |---|---|
-| ![Compact](docs/compact.png) | **Now Playing from any app.** Music, Spotify, Podcasts, a YouTube tab in Safari or Chrome: whatever macOS is playing shows up with its cover art, a waveform tinted to match, and a scrubber you can drag. No setup and no permission prompts. |
+| ![Compact](docs/compact.png) | **Now Playing from any app.** Music, Spotify, Podcasts, a YouTube tab in Safari or Chrome: whatever macOS is playing shows up with its cover art, a waveform tinted to match, and a scrubber you can drag. Covers come from the app itself when it offers one, or from Apple's music catalog, which also recognizes music videos and YouTube Music in a browser. No setup and no permission prompts. |
 | ![Track preview](docs/track-preview.png) | **Track previews.** When the song changes, the island widens for a moment to show the new title and artist. |
 | ![Timer with a second activity](docs/timer.png) | **Timers, and more than one thing at once.** A second activity splits off into its own bubble. Click it to swap. |
 | ![Event card](docs/event-card.png) | **Your next meeting.** Fifteen minutes before a calendar event, it appears with a countdown and a Join button for video calls. Off until you turn it on in Settings. |
@@ -105,7 +105,7 @@ Right-click the island or use the menu bar icon, then choose **Settings…**
 ## Privacy
 
 - No analytics, no accounts, nothing phones home.
-- **Artwork lookups** are the only network requests. When a track has no local cover, the app asks Apple's public iTunes catalog for one, sending the track's store ID or its artist and title. Turn off **Find album artwork online** in Settings and it shows the playing app's icon instead.
+- **Artwork lookups** are the only network requests. When a track has no local cover, the app downloads the cover the playing app links to (for Apple's apps, from Apple's image server), or asks Apple's public iTunes catalog for one, sending the track's store ID or its artist and title. For a browser tab, that's the video's title and channel. Turn off **Find album artwork online** in Settings and it shows the playing app's icon instead.
 - **Calendar** data is read on your Mac and never leaves it.
 - The URL scheme only accepts display data. Links in activities are limited to http and https.
 
@@ -138,6 +138,7 @@ Sources/notch/           the command-line tool
 
 - It needs a display with a notch. With the lid closed on an external display, the island hides.
 - macOS doesn't let third-party apps answer phone calls, read Focus status, or show other apps' Live Activities, so those aren't here.
+- Cover images that browsers and Spotify hand to macOS can't be read by other apps. Songs are found in Apple's catalog instead, so a video that isn't music shows the browser's icon.
 - Builds are signed ad hoc by default. If you rebuild, macOS may ask again for Calendar or Automation access. Set `CODESIGN_IDENTITY` to your own certificate to avoid that: `CODESIGN_IDENTITY="Apple Development: …" make install`.
 - Developed and tested on macOS 27 on a 16-inch MacBook Pro. It targets macOS 14 and later, but older versions haven't been tested.
 

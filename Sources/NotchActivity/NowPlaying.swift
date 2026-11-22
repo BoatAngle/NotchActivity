@@ -52,9 +52,13 @@ struct RawTrack: Equatable {
     var bundleID: String
     var appName: String
     var storeID: String?
+    /// A link to the cover, from the player itself (Apple Music, Podcasts, TV, Spotify's scripting).
     var artworkURL: String?
 
     var id: String { "\(bundleID)|\(title)|\(artist)|\(album)" }
+    /// Players often report the title first and the cover link a moment later, so the link is
+    /// part of the artwork key: when it shows up, the cover is looked up again.
+    var artworkKey: String { "\(id)|\(artworkURL ?? "")" }
 }
 
 // MARK: - Controller
@@ -80,6 +84,8 @@ final class MusicController {
     @ObservationIgnored private let system = SystemNowPlaying()
     @ObservationIgnored private let bridge = ScriptBridge()
     @ObservationIgnored private lazy var artwork = ArtworkResolver(bridge: bridge)
+    /// The artwork lookup the island is waiting on; older results are ignored.
+    @ObservationIgnored private var artworkKey = ""
     @ObservationIgnored private var tickTimer: Timer?
     @ObservationIgnored private var lastRaw: RawTrack?
     @ObservationIgnored private var pausedSince: Date?
@@ -150,15 +156,19 @@ final class MusicController {
             return
         }
 
-        let id = raw.id
-        let cached = artwork.cached(id)
+        let id = raw.id, key = raw.artworkKey
+        let cached = artwork.cached(key)
+        // While a better cover loads for the same track, keep showing the one it has.
+        let current = track?.id == id ? track : nil
         setTrack(TrackInfo(id: id, title: raw.title, artist: raw.artist, album: raw.album,
                            duration: max(0, raw.duration), position: raw.position, sampledAt: raw.sampledAt,
                            isPlaying: raw.isPlaying, rate: raw.rate,
                            appBundleID: raw.bundleID, appName: raw.appName,
-                           artwork: cached?.image, colors: cached?.colors ?? AppIcons.colors(for: raw.bundleID)))
+                           artwork: cached?.image ?? current?.artwork,
+                           colors: cached?.colors ?? current?.colors ?? AppIcons.colors(for: raw.bundleID)))
+        artworkKey = key
         artwork.resolve(raw, allowOnline: allowOnlineArtwork()) { [weak self] image, colors in
-            guard let self, self.track?.id == id else { return }
+            guard let self, self.artworkKey == key, self.track?.id == id else { return }
             self.track?.artwork = image
             self.track?.colors = colors
         }
@@ -410,7 +420,13 @@ final class SystemNowPlaying {
                         rate: rate > 0 ? rate : 1,
                         bundleID: bundle,
                         appName: AppIcons.name(for: bundle, fallback: o["app"] as? String),
-                        storeID: storeID == "0" ? nil : storeID)
+                        storeID: storeID == "0" ? nil : storeID,
+                        artworkURL: webLink(o["artworkURL"] as? String))
+    }
+
+    private static func webLink(_ s: String?) -> String? {
+        guard let s, let scheme = URL(string: s)?.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return nil }
+        return s
     }
 
     private static let script = #"""
@@ -441,6 +457,14 @@ final class SystemNowPlaying {
             o.title = get('Title'); o.artist = get('Artist'); o.album = get('Album');
             o.duration = get('Duration'); o.elapsed = get('ElapsedTime'); o.rate = get('PlaybackRate');
             o.storeID = get('iTunesStoreIdentifier');
+            // Apple's apps identify their cover by its web address (the same picture Control
+            // Center shows). Other apps use an opaque ID here, which is ignored.
+            let art = get('ArtworkIdentifier');
+            if (typeof art !== 'string' || !/^https?:\/\//i.test(art)) {
+              const meta = item.metadata;
+              art = (meta && !meta.isNil() && !meta.artworkURL.isNil()) ? ObjC.unwrap(meta.artworkURL.absoluteString) : null;
+            }
+            if (typeof art === 'string' && /^https?:\/\//i.test(art)) o.artworkURL = art;
             const ts = info.valueForKey('kMRMediaRemoteNowPlayingInfoTimestamp');
             o.timestamp = ts.isNil() ? null : ts.timeIntervalSince1970;
           }
@@ -599,9 +623,19 @@ final class ScriptBridge: @unchecked Sendable {
 
 /// Finds cover art for a track:
 ///   1. Apple Music via Apple Events, only if Automation access was already granted (never prompts)
-///   2. a URL supplied by the player (Spotify, scripts backend)
-///   3. the public iTunes catalog — by store ID, else by "artist title" for music apps
-///   4. nothing: the island shows the source app's icon instead
+///   2. the cover link the player supplies: Apple Music, Podcasts and TV report one to the
+///      system; Spotify's scripting (scripts backend) does too
+///   3. the public iTunes catalog by store ID (songs, episodes, videos)
+///   4. the catalog by artist and title, accepted only when both agree (`ArtworkMatch`). This
+///      also covers browser tabs, whose music videos are titled "Artist - Song (Official Video)"
+///   5. nothing: the island shows the source app's icon instead
+///
+/// Steps 2–4 go online and are skipped when "Find album artwork online" is off.
+///
+/// What's not possible: a cover an app hands to the system as image data (browsers, Spotify)
+/// is only released through an asynchronous MediaRemote call that needs an Objective-C block,
+/// which `osascript`'s JavaScript bridge can't create for a private framework. Tried
+/// 2026-11-21: passing a block borrowed from a public API crashes osascript.
 @MainActor
 final class ArtworkResolver {
     private enum State {
@@ -626,7 +660,7 @@ final class ArtworkResolver {
     }
 
     func resolve(_ raw: RawTrack, allowOnline: Bool, completion: @escaping (NSImage, [Color]) -> Void) {
-        let id = raw.id
+        let id = raw.artworkKey
         guard states[id] == nil else { return }
         states[id] = .loading
         order.append(id)
@@ -648,27 +682,37 @@ final class ArtworkResolver {
     }
 
     private func fetch(_ raw: RawTrack, allowOnline: Bool) async -> Data? {
-        if raw.bundleID == ScriptBridge.music, let data = await localMusicArtwork() {
-            nowPlayingLog.info("Artwork: from Music (\(data.count) bytes)")
+        let app = raw.bundleID
+        if app == ScriptBridge.music, let data = await localMusicArtwork() {
+            nowPlayingLog.notice("Artwork for \(app, privacy: .public): from Music (\(data.count) bytes)")
             return data
         }
-        if let s = raw.artworkURL, let url = URL(string: s), let data = await download(url) { return data }
         guard allowOnline else { return nil }
-        if let storeID = raw.storeID {
-            if let url = await catalogArtwork(query: "lookup?id=\(storeID)&entity=song", matchingArtist: nil),
-               let data = await download(url) {
-                nowPlayingLog.info("Artwork: catalog lookup by store ID (\(data.count) bytes)")
-                return data
-            }
-            nowPlayingLog.info("Artwork: catalog lookup by store ID found nothing")
+        if let s = raw.artworkURL, let url = URL(string: s), let data = await download(url) {
+            nowPlayingLog.notice("Artwork for \(app, privacy: .public): the player's own cover link, \(url.host ?? "", privacy: .public) (\(data.count) bytes)")
+            return data
         }
-        guard !raw.artist.isEmpty, !AppIcons.isBrowser(raw.bundleID) else { return nil }
+        if let storeID = raw.storeID,
+           let url = await catalogArtwork(query: "lookup?id=\(storeID)", matching: nil),
+           let data = await download(url) {
+            nowPlayingLog.notice("Artwork for \(app, privacy: .public): catalog, by store ID (\(data.count) bytes)")
+            return data
+        }
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: "&+=?")
-        guard let term = "\(raw.artist) \(raw.title)".addingPercentEncoding(withAllowedCharacters: allowed),
-              let url = await catalogArtwork(query: "search?term=\(term)&media=music&entity=song&limit=5",
-                                             matchingArtist: raw.artist) else { return nil }
-        return await download(url)
+        for candidate in ArtworkMatch.candidates(artist: raw.artist, title: raw.title,
+                                                 fromBrowser: AppIcons.isBrowser(app)) {
+            guard let term = "\(candidate.artist) \(candidate.title)".addingPercentEncoding(withAllowedCharacters: allowed)
+            else { continue }
+            if let url = await catalogArtwork(query: "search?term=\(term)&media=music&entity=song&limit=10",
+                                              matching: candidate),
+               let data = await download(url) {
+                nowPlayingLog.notice("Artwork for \(app, privacy: .public): catalog, matched by artist and title (\(data.count) bytes)")
+                return data
+            }
+        }
+        nowPlayingLog.notice("Artwork for \(app, privacy: .public): none found; showing the app's icon")
+        return nil
     }
 
     private func localMusicArtwork() async -> Data? {
@@ -682,19 +726,22 @@ final class ArtworkResolver {
         }
     }
 
-    private func catalogArtwork(query: String, matchingArtist artist: String?) async -> URL? {
+    /// The first result's cover (600 px), or with `candidate`, the first result whose title
+    /// and artist both match it.
+    private func catalogArtwork(query: String, matching candidate: ArtworkMatch.Candidate?) async -> URL? {
         guard let url = URL(string: "https://itunes.apple.com/" + query),
               let data = await download(url),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = json["results"] as? [[String: Any]] else { return nil }
-        let wanted = artist?.lowercased()
         for result in results {
-            guard let art = result["artworkUrl100"] as? String else { continue }
-            if let wanted {
-                let found = (result["artistName"] as? String ?? "").lowercased()
-                guard !found.isEmpty, found.contains(wanted) || wanted.contains(found) else { continue }
-            }
-            return URL(string: art.replacingOccurrences(of: "100x100", with: "600x600"))
+            // Podcast episodes carry artworkUrl600/160, songs and videos artworkUrl100.
+            guard let art = ["artworkUrl600", "artworkUrl160", "artworkUrl100", "artworkUrl60"]
+                .lazy.compactMap({ result[$0] as? String }).first else { continue }
+            if let candidate, !ArtworkMatch.matches(candidate,
+                                                    title: result["trackName"] as? String ?? "",
+                                                    artist: result["artistName"] as? String ?? "") { continue }
+            return URL(string: art.replacingOccurrences(of: #"/\d+x\d+(bb)?\."#, with: "/600x600bb.",
+                                                        options: .regularExpression))
         }
         return nil
     }
@@ -708,6 +755,92 @@ final class ArtworkResolver {
             nowPlayingLog.info("Artwork: \(url.host ?? "", privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
+    }
+}
+
+/// Decides whether a catalog search result is the track that's playing. A wrong cover is worse
+/// than the app's icon, so a result counts only when its title and its artist both agree.
+///
+/// Browser tabs report video titles and channel names ("Artist - Song (Official Video)",
+/// "ArtistVEVO", "Artist - Topic"), so both sides are cleaned up the same way before comparing.
+/// A video that isn't music finds no match and keeps the browser's icon.
+enum ArtworkMatch {
+    struct Candidate: Equatable {
+        var artist: String
+        var title: String
+    }
+
+    /// Searches to try, best first.
+    static func candidates(artist: String, title: String, fromBrowser: Bool) -> [Candidate] {
+        var list: [Candidate] = []
+        func add(_ artist: String, _ title: String) {
+            let c = Candidate(artist: cleanArtist(artist), title: cleanTitle(title))
+            guard compact(c.artist).count >= 2, compact(c.title).count >= 2, !list.contains(c) else { return }
+            list.append(c)
+        }
+        // "Artist - Song (Official Video)" uploaded by a channel named after the label or "…VEVO".
+        if fromBrowser, let dash = title.range(of: #"\s[-–—]\s"#, options: .regularExpression) {
+            add(String(title[..<dash.lowerBound]), String(title[dash.upperBound...]))
+        }
+        add(artist, title)
+        return list
+    }
+
+    static func matches(_ c: Candidate, title: String, artist: String) -> Bool {
+        let wantTitle = compact(cleanTitle(c.title)), gotTitle = compact(cleanTitle(title))
+        let wantArtist = compact(cleanArtist(c.artist)), gotArtist = compact(cleanArtist(artist))
+        return similar(wantTitle, gotTitle, minimumOverlap: 0.6) && overlaps(wantArtist, gotArtist)
+    }
+
+    // MARK: Cleanup
+
+    /// Drops what video and store titles add around the song's name: bracketed notes
+    /// ("(Official Video)", "[4K]", "(feat. X)"), "feat." tails, "| Channel" tails and
+    /// " - Remastered 2011"-style suffixes.
+    static func cleanTitle(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: #"[\(\[\{【][^\)\]\}】]*[\)\]\}】]"#, with: " ", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"[\"“”«»]"#, with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\s+\|.*$"#, with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"(?i)\s+(feat\.?|ft\.?|featuring)\s.*$"#, with: "", options: .regularExpression)
+        t = t.replacingOccurrences(
+            of: #"(?i)\s[-–—]\s[^-–—]*\b(remaster(ed)?|official|video|audio|lyrics?|visuali[sz]er|version|edit|mono|stereo|live|single|radio|mv|hd|4k)\b[^-–—]*$"#,
+            with: "", options: .regularExpression)
+        return t.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Drops what channel names add around the artist: " - Topic", "VEVO", "Official",
+    /// and anyone after "feat.".
+    static func cleanArtist(_ s: String) -> String {
+        var a = s.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+        a = a.replacingOccurrences(of: #"(?i)vevo$"#, with: "", options: .regularExpression)
+        a = a.replacingOccurrences(of: #"(?i)\b(official( channel)?)\b"#, with: "", options: .regularExpression)
+        a = a.replacingOccurrences(of: #"(?i)\s+(feat\.?|ft\.?|featuring|x|with)\s.*$"#, with: "", options: .regularExpression)
+        return a.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Lowercased letters and digits only, accents removed, "&" read as "and":
+    /// "Beyoncé & JAY-Z" → "beyonceandjayz".
+    static func compact(_ s: String) -> String {
+        let folded = s.replacingOccurrences(of: "&", with: " and ")
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        return String(String.UnicodeScalarView(folded.unicodeScalars.filter(CharacterSet.alphanumerics.contains)))
+    }
+
+    /// Equal, or one starts with the other and covers most of it ("song" vs "songpart2" doesn't).
+    private static func similar(_ a: String, _ b: String, minimumOverlap: Double) -> Bool {
+        guard a.count >= 2, b.count >= 2 else { return false }
+        if a == b { return true }
+        let (short, long) = a.count <= b.count ? (a, b) : (b, a)
+        return short.count >= 4 && long.hasPrefix(short) && Double(short.count) / Double(long.count) >= minimumOverlap
+    }
+
+    /// One artist credit contains the other ("taylorswift" in "taylorswiftandedsheeran").
+    /// Very short names must match exactly, so "ye" isn't found inside "kanyewest".
+    private static func overlaps(_ a: String, _ b: String) -> Bool {
+        guard a.count >= 2, b.count >= 2 else { return false }
+        if a == b { return true }
+        let (short, long) = a.count <= b.count ? (a, b) : (b, a)
+        return short.count >= 3 && long.contains(short)
     }
 }
 
