@@ -678,35 +678,51 @@ final class ScriptBridge: @unchecked Sendable {
         }
     }
 
-    func musicArtwork() -> Data? {
+    /// Music's current track: name, artist and cover, read from the same track in one request,
+    /// so the cover can be checked against the song Now Playing reported. Right after a skip,
+    /// Music can still answer with the previous track (seen 2026-11-28: new songs got the cover
+    /// of the one before, byte for byte).
+    func musicCurrentArtwork() -> (title: String, artist: String, data: Data?)? {
         let source = """
         tell application id "com.apple.Music"
+            set t to current track
+            set n to name of t
+            set a to artist of t
+            set d to missing value
             try
-                return raw data of artwork 1 of current track
+                set d to raw data of artwork 1 of t
             end try
-            try
-                return data of artwork 1 of current track
-            end try
+            if d is missing value then
+                try
+                    set d to data of artwork 1 of t
+                end try
+            end if
+            return {n, a, d}
         end tell
-        return missing value
         """
-        if case .success(let d) = run(source), d.descriptorType != typeNull, !d.data.isEmpty { return d.data }
-        return nil
+        guard case .success(let list) = run(source), list.numberOfItems >= 3 else { return nil }
+        // A cover that hasn't loaded yet comes back as `missing value`: a 4-byte type code, not an image.
+        let art = list.atIndex(3).flatMap { d -> Data? in
+            d.descriptorType == typeNull || d.descriptorType == typeType || d.data.count < 64 ? nil : d.data
+        }
+        return (list.atIndex(1)?.stringValue ?? "", list.atIndex(2)?.stringValue ?? "", art)
     }
 }
 
 // MARK: - Artwork
 
 /// Finds cover art for a track:
-///   1. Apple Music via Apple Events, only if Automation access was already granted (never prompts)
-///   2. the cover link the player supplies: Apple Music, Podcasts and TV report one to the
-///      system; Spotify's scripting (scripts backend) does too
+///   1. the cover link the player supplies: Apple Music, Podcasts and TV report one to the
+///      system; Spotify's scripting (scripts backend) does too. It comes with the song's own
+///      Now Playing details, so it can't belong to the previous song
+///   2. Music via Apple Events, only if Automation access was already granted (never prompts),
+///      and only once Music reports the same song with its cover loaded
 ///   3. the public iTunes catalog by store ID (songs, episodes, videos)
 ///   4. the catalog by artist and title, accepted only when both agree (`ArtworkMatch`). This
 ///      also covers browser tabs, whose music videos are titled "Artist - Song (Official Video)"
 ///   5. nothing: the island shows the source app's icon instead
 ///
-/// Steps 2–4 go online and are skipped when "Find album artwork online" is off.
+/// Steps 1, 3 and 4 go online and are skipped when "Find album artwork online" is off.
 ///
 /// What's not possible: a cover an app hands to the system as image data (browsers, Spotify)
 /// is only released through an asynchronous MediaRemote call that needs an Objective-C block,
@@ -759,15 +775,18 @@ final class ArtworkResolver {
 
     private func fetch(_ raw: RawTrack, allowOnline: Bool) async -> Data? {
         let app = raw.bundleID
-        if app == ScriptBridge.music, let data = await localMusicArtwork() {
+        // The cover link arrives with the song's own Now Playing details, so it always belongs to
+        // this song. Music's scripting can lag a skip, so it's only used for songs without a link
+        // (files in the library), or when online artwork is off.
+        if allowOnline, let s = raw.artworkURL, let url = URL(string: s), let data = await download(url) {
+            nowPlayingLog.notice("Artwork for \(app, privacy: .public): the player's own cover link, \(url.host ?? "", privacy: .public) (\(data.count) bytes)")
+            return data
+        }
+        if app == ScriptBridge.music, let data = await localMusicArtwork(for: raw) {
             nowPlayingLog.notice("Artwork for \(app, privacy: .public): from Music (\(data.count) bytes)")
             return data
         }
         guard allowOnline else { return nil }
-        if let s = raw.artworkURL, let url = URL(string: s), let data = await download(url) {
-            nowPlayingLog.notice("Artwork for \(app, privacy: .public): the player's own cover link, \(url.host ?? "", privacy: .public) (\(data.count) bytes)")
-            return data
-        }
         if let storeID = raw.storeID,
            let url = await catalogArtwork(query: "lookup?id=\(storeID)", matching: nil),
            let data = await download(url) {
@@ -791,15 +810,36 @@ final class ArtworkResolver {
         return nil
     }
 
-    private func localMusicArtwork() async -> Data? {
+    /// The cover of the song Music is playing, but only once Music agrees which song that is and
+    /// has loaded its cover: both can lag a skip, so this checks and retries for ~1.5 s.
+    private func localMusicArtwork(for raw: RawTrack) async -> Data? {
         let bridge = self.bridge
-        return await withCheckedContinuation { continuation in
-            bridge.queue.async {
-                let permitted = bridge.automationPermitted(ScriptBridge.music)
-                nowPlayingLog.info("Artwork: Automation access to Music \(permitted ? "granted" : "not granted", privacy: .public)")
-                continuation.resume(returning: permitted ? bridge.musicArtwork() : nil)
+        func same(_ a: String, _ b: String) -> Bool {
+            a.trimmingCharacters(in: .whitespaces).lowercased() == b.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        for attempt in 0..<5 {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
+            let current = await withCheckedContinuation { continuation in
+                bridge.queue.async {
+                    guard bridge.automationPermitted(ScriptBridge.music) else {
+                        continuation.resume(returning: nil as (title: String, artist: String, data: Data?)?)
+                        return
+                    }
+                    continuation.resume(returning: bridge.musicCurrentArtwork())
+                }
+            }
+            guard let current else { return nil }       // no Automation access, or Music didn't answer
+            // Music can lag a skip (still the previous song) or not have loaded the new cover yet.
+            if same(current.title, raw.title), raw.artist.isEmpty || same(current.artist, raw.artist),
+               let data = current.data {
+                if attempt > 0 {
+                    nowPlayingLog.notice("Artwork for com.apple.Music: Music had the cover after \(attempt, privacy: .public) retr\(attempt == 1 ? "y" : "ies", privacy: .public)")
+                }
+                return data
             }
         }
+        nowPlayingLog.notice("Artwork for com.apple.Music: Music didn't have this song's cover yet; using other sources")
+        return nil
     }
 
     /// The first result's cover (600 px), or with `candidate`, the first result whose title

@@ -106,7 +106,7 @@ Right-click the island or use the menu bar icon, then choose **Settings…**
 ## Privacy
 
 - No analytics, no accounts, nothing phones home.
-- **Artwork lookups** are the only network requests. When a track has no local cover, the app downloads the cover the playing app links to (for Apple's apps, from Apple's image server), or asks Apple's public iTunes catalog for one, sending the track's store ID or its artist and title. For a browser tab, that's the video's title and channel. Turn off **Find album artwork online** in Settings and it shows the playing app's icon instead.
+- **Artwork lookups** are the only network requests. The app downloads the cover the playing app links to (for Apple's apps, from Apple's image server), or, when there's no link and no local cover, asks Apple's public iTunes catalog for one, sending the track's store ID or its artist and title. For a browser tab, that's the video's title and channel. Turn off **Find album artwork online** in Settings and it shows the playing app's icon instead.
 - **Calendar** data is read on your Mac and never leaves it.
 - **Messages** are read on your Mac from the Messages app's own database, which is why the feature needs Full Disk Access, and names and photos come from Contacts. Summaries are written on your Mac by Apple Intelligence. Nothing about your messages leaves your Mac, and the app's log never records what a message says or who sent it.
 - The URL scheme only accepts display data. Links in activities are limited to http and https.
