@@ -93,6 +93,10 @@ final class MusicController {
     /// Title and artist of the last song announced with a track preview.
     @ObservationIgnored private var announced: String?
     @ObservationIgnored private var holding = false
+    /// When the held app was first found making no sound.
+    @ObservationIgnored private var silentSince: Date?
+    /// How long "nothing playing", or silence from the held app, has to last before it's believed.
+    private static let gap: TimeInterval = 3
     @ObservationIgnored private var tickTimer: Timer?
     @ObservationIgnored private var lastRaw: RawTrack?
     @ObservationIgnored private var pausedSince: Date?
@@ -161,30 +165,40 @@ final class MusicController {
         // macOS sometimes hands the Now Playing slot back and forth between the app that's
         // playing and another app's paused item: recorded 2026-11-21, Music and a Safari web app
         // with a stopped video swapped seven times in half a minute. A playing track wins over
-        // another app's paused one (or over nothing) for as long as it can still be playing.
-        if let held = anchor {
-            if let c = current, c.bundleID == held.bundleID || c.isPlaying {
+        // another app's paused one for as long as its app is still making sound.
+        //
+        // It does not win over nothing. When macOS reports nothing playing, that is believed
+        // after a short gap (below); holding on there kept a finished browser clip "playing" for
+        // up to 10 minutes (2026-12-28).
+        if let held = anchor, let c = current {
+            if c.bundleID == held.bundleID || c.isPlaying {
                 anchor = nil                 // its own app spoke up, or something else really started
-            } else if Self.canStillBePlaying(held, at: now) {
+            } else if Self.canStillBePlaying(held, at: now), isAudible(held.bundleID, at: now) {
                 if !holding {
                     holding = true
-                    nowPlayingLog.notice("Holding \(held.bundleID, privacy: .public) as playing; macOS reports \(current?.bundleID ?? "nothing", privacy: .public) \(current == nil ? "" : "paused", privacy: .public)")
+                    nowPlayingLog.notice("Holding \(held.bundleID, privacy: .public) as playing; macOS reports \(c.bundleID, privacy: .public) paused")
                 }
                 current = held
             } else {
                 anchor = nil
             }
         }
-        if let c = current, c.isPlaying { anchor = c }
-        if holding, current?.bundleID != anchor?.bundleID || incoming?.bundleID == anchor?.bundleID {
+        if let c = current, c.isPlaying, incoming?.bundleID == c.bundleID {
+            anchor = c
+            silentSince = nil
+        }
+        if holding, let c = current, c.bundleID != anchor?.bundleID || incoming?.bundleID == anchor?.bundleID {
             holding = false
-            nowPlayingLog.notice("Stopped holding; showing \(current?.bundleID ?? "nothing", privacy: .public)")
+            nowPlayingLog.notice("Stopped holding; showing \(c.bundleID, privacy: .public)")
         }
 
         guard let raw = current else {
             // Don't clear the island on a momentary gap; wait to see that nothing is playing.
             if missingSince == nil { missingSince = now }
-            if let since = missingSince, now.timeIntervalSince(since) >= 3 {
+            if let since = missingSince, now.timeIntervalSince(since) >= Self.gap {
+                if track != nil { nowPlayingLog.notice("Nothing is playing; cleared the island") }
+                anchor = nil
+                holding = false
                 pausedSince = nil
                 setTrack(nil)
             }
@@ -221,6 +235,13 @@ final class MusicController {
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: t.bundleID).isEmpty else { return false }
         let elapsed = now.timeIntervalSince(t.sampledAt) * max(t.rate, 0.1)
         return t.duration > 1 ? t.position + elapsed < t.duration + 2 : elapsed < 600
+    }
+
+    /// Whether an app is making sound, allowing for a short gap between songs or while buffering.
+    private func isAudible(_ bundleID: String, at now: Date) -> Bool {
+        if AudioClients.isPlayingSound(app: bundleID) { silentSince = nil; return true }
+        if silentSince == nil { silentSince = now }
+        return now.timeIntervalSince(silentSince ?? now) < Self.gap
     }
 
     private func setTrack(_ new: TrackInfo?) {

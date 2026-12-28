@@ -246,7 +246,7 @@ final class DictationMonitor {
     static let mergedChime: TimeInterval = 3.2
 
     func start() {
-        var addr = Self.address(kAudioHardwarePropertyProcessObjectList)
+        var addr = AudioClients.address(kAudioHardwarePropertyProcessObjectList)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             MainActor.assumeIsolated { self?.rescan() }
         }
@@ -254,7 +254,7 @@ final class DictationMonitor {
             listListener = block
         }
         rescan()
-        chiming = speechClients.contains(where: Self.isPlayingSound)   // a chime already under way doesn't count
+        chiming = speechClients.contains(where: AudioClients.isPlayingSound)   // a chime already under way doesn't count
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.soundChanged() }
         }
@@ -264,12 +264,12 @@ final class DictationMonitor {
     }
 
     private func rescan() {
-        speechClients = Self.processObjects().filter { Self.bundleID(of: $0) == Self.speechService }
+        speechClients = AudioClients.processObjects().filter { AudioClients.bundleID(of: $0) == Self.speechService }
     }
 
     private func soundChanged() {
         guard !speechClients.isEmpty || chiming else { return }
-        let playing = speechClients.contains(where: Self.isPlayingSound)
+        let playing = speechClients.contains(where: AudioClients.isPlayingSound)
         guard playing != chiming else { return }
         chiming = playing
         let now = Date()
@@ -299,15 +299,30 @@ final class DictationMonitor {
         timeout?.cancel()
         timeout = nil
     }
+}
 
-    // MARK: CoreAudio reads
+// MARK: - Which apps are making sound
 
-    nonisolated private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+/// CoreAudio's list of apps using audio. Reading it needs no permission.
+enum AudioClients {
+    /// Safari and other WebKit apps play through this shared process, not their own.
+    private static let webKitAudio = "com.apple.WebKit.GPU"
+
+    /// Whether an app, or a helper process playing on its behalf, is sending out sound now.
+    static func isPlayingSound(app: String) -> Bool {
+        processObjects().contains { client in
+            guard isPlayingSound(client), let id = bundleID(of: client) else { return false }
+            return id == app || id.hasPrefix(app + ".")
+                || (id == webKitAudio && !ScriptBridge.players.contains(app))
+        }
+    }
+
+    static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                                    mElement: kAudioObjectPropertyElementMain)
     }
 
-    nonisolated private static func processObjects() -> [AudioObjectID] {
+    static func processObjects() -> [AudioObjectID] {
         var addr = address(kAudioHardwarePropertyProcessObjectList)
         var size: UInt32 = 0
         let system = AudioObjectID(kAudioObjectSystemObject)
@@ -317,7 +332,7 @@ final class DictationMonitor {
         return ids
     }
 
-    nonisolated private static func bundleID(of id: AudioObjectID) -> String? {
+    static func bundleID(of id: AudioObjectID) -> String? {
         var addr = address(kAudioProcessPropertyBundleID)
         var value: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
@@ -327,7 +342,7 @@ final class DictationMonitor {
         }
     }
 
-    nonisolated private static func isPlayingSound(_ id: AudioObjectID) -> Bool {
+    static func isPlayingSound(_ id: AudioObjectID) -> Bool {
         var addr = address(kAudioProcessPropertyIsRunningOutput)
         var value: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
